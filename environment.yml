@@ -1,0 +1,11 @@
+name: htf_cal
+channels:
+  - defaults
+dependencies:
+  - python<4.0
+  - pandas
+  - notebook
+  - pip
+  - pip:
+    - ics
+    - noaa-coops
