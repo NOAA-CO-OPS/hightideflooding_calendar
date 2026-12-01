@@ -2,15 +2,17 @@
 ##
 ## Description: Compiling daily likelihood of high tide flooding (HTF) for the next three months data from NOAA CO-OPS'S High Tide Flooding Outlook 
 ##              (https://tidesandcurrents.noaa.gov/high-tide-flooding/monthly-outlook.html) at various tide gauges to create
-##               a csv and ics importable into most digital calendars (e.g. Google Calendar, Outlook Calendar, Apple Calendar).
+##               a singular csv importable into Google Calendar.
 ##
 ## This script uses the noaa_coops library to retrieve HTF predictions for the next three months for multiple stations defined from a bounding box, 
-## formats it into a DataFrame, and saves it as a CSV file and ics file suitable for import into your digital calendar of choice. Users input 
-## target threshold for HTF, custom region or pre-defined coastal state, minimum likelihood, and calendar language. 
-
-## Users need to manually import the resulting ics file into Google Calendar, Outlook, or Apple Calendar as a new calendar (recommended separate from your personal calendar) to view the 
-## HTF likelihood events for each station, including links to NOAA's tide predictions (long term forecast), water level (real time data), Coastal Inundation Dashboard and weather.gov. 
-##          
+## formats it into a DataFrame, and saves it as a CSV file suitable for Google Calendar import based on the user input 
+## for start and end date, threshold for HTF, region, and minimum likelihood. The CSV includes the station name, date, 
+## likelihood percentage, and links to NOAA's tide predictions (long term forecast) and water level (real time data) 
+## for the specified date, and the Coastal Inundation Dashboard for each station.
+##
+## Users will need to manually import the resulting ics file into Google Calendar, Outlook, or Apple Calendar as a new calendar (recommended separate from your personal calendar) to view the 
+## HTF likelihood events for each station.     
+##           
 ## Authors: Liana Heberer, Matthew Conlin, Karen Kavanaugh, Bret Folger, William Brooks, Doug Marcy
 
 
@@ -19,9 +21,75 @@ import datetime
 import logging
 from ics import Calendar as IcsCalendar, Event as IcsEvent
 from noaa_coops import Station, get_stations_from_bbox
+from noaa_coops.station import COOPSAPIError
 import pandas as pd
-from pprint import pprint, pformat
+from pprint import pformat
 import requests
+
+
+def get_region_station_ids(region):
+    '''
+    This function returns unique station IDs within the requested region, for use in later warning messages.
+    '''
+    if isinstance(region, str):
+        states = state_by_region(region)
+        region_bbox_list = [
+            (state, bbox_by_state(state)) for state in states
+        ]
+    elif isinstance(region, list):
+        if len(region) == 4 and all(isinstance(x, (float, int)) for x in region):
+            region_bbox_list = [("custom bounding box", region)]
+        else:
+            region_bbox_list = []
+            for region_name in region:
+                states = state_by_region(region_name)
+                region_bbox_list.extend(
+                    (state, bbox_by_state(state)) for state in states
+                )
+
+    station_ids_in_region = []
+    for state_name, region_bbox in region_bbox_list:
+        lat_coords = [region_bbox[0], region_bbox[1]]
+        lon_coords = [region_bbox[2], region_bbox[3]]
+        station_ids = get_stations_from_bbox(lat_coords=lat_coords, lon_coords=lon_coords)
+        logging.info(
+            pformat(f"Station IDs for {state_name} {region_bbox}: {station_ids}")
+        )
+        for station_id in station_ids:
+            if station_id not in station_ids_in_region:
+                station_ids_in_region.append(station_id)
+    return station_ids_in_region
+
+
+def get_region_station_thresholds(station_ids):
+    '''
+    This function returns each station's name and whether its NOS/NWS minor threshold exists, used for providing warning messages to the user about potential gaps in the calendar data for stations without thresholds.
+    '''
+    station_thresholds = {}
+    metadata_url = (
+        "https://api.tidesandcurrents.noaa.gov/mdapi/prod/webapi/"
+        "stations/{station_id}.json?expand=floodlevels&units=english"
+    )
+    for station_id in station_ids:
+        response = requests.get(
+            metadata_url.format(station_id=station_id),
+            timeout=30,
+        )
+        response.raise_for_status()
+        station_data = response.json().get("stations", [])
+        if not station_data:
+            raise ValueError(
+                f"No station data returned for station {station_id} when checking flood levels."
+            )
+        station = station_data[0]
+        floodlevels = station.get("floodlevels") or {}
+        station_thresholds[station_id] = {
+            "name": station.get("name") or "Unknown station",
+            "state": station.get("state") or "Unknown state",
+            "nos_minor": floodlevels.get("nos_minor") is not None,
+            "nws_minor": floodlevels.get("nws_minor") is not None,
+        }
+    return station_thresholds
 
 
 def get_region_htf_preds(region, threshold_type, verbose):
@@ -36,77 +104,152 @@ def get_region_htf_preds(region, threshold_type, verbose):
 
     logging.info("Started at " + datetime.datetime.now().strftime('%m-%d-%Y %H:%M:%S'))
 
-    start_date = (datetime.datetime.now() + pd.DateOffset(months=1)).replace(day=1,hour=0,minute=0,second=0,microsecond=0)  # The first of next month #
-    end_date = start_date + pd.DateOffset(months=3) - pd.DateOffset(minutes=1)  # Through the next three months
+    start_date = datetime.datetime.now().replace(hour=0,minute=0,second=0,microsecond=0) # Today #
+    end_date = start_date + pd.DateOffset(months=2) - pd.DateOffset(minutes=1)  # Through the next two months
 
-    # Convert input regions into a list of bounding boxes, depending on what was passed #
-    if isinstance(region,str):  # A single region code was passed #
-        states = state_by_region(region)
-        region_bbox_list = [bbox_by_state(state) for state in states]
-    elif isinstance(region,list):
-        if len(region)==4 and all(isinstance(x, (float,int)) for x in region):  # A four-coordinate custom bounding box was passed #
-            region_bbox_list = [region]
-        else:  # An n-element list of region codes was passed #
-            region_bbox_list_all = []
-            for r in region:
-                states = state_by_region(r)
-                region_bbox_list_1 = [bbox_by_state(state) for state in states]
-                region_bbox_list_all.append(region_bbox_list_1)
-            region_bbox_list = [item for sublist in region_bbox_list_all for item in sublist]
-
-    c = -1
-    region_data_all = []
-    for region_bbox in region_bbox_list:
-        c += 1
-        lat_coords = [region_bbox[0], region_bbox[1]]
-        lon_coords = [region_bbox[2], region_bbox[3]]
-        region_data = []
-        station_ids = get_stations_from_bbox(lat_coords=lat_coords, lon_coords=lon_coords)
-        logging.info(pformat(f"Station IDs for {region} {region_bbox_list[c]}: {station_ids}"))
-
-        base_url = "https://api.tidesandcurrents.noaa.gov/dpapi/prod/webapi/htb.json"
-        region_data = []
-        params = {"start_date": start_date.strftime('%Y%m%d'),
-                  "end_date": end_date.strftime('%Y%m%d'),
-                  "station_flood": "true",
-                  "threshold": threshold_type,
-                  "units": "english"}    
-        for station_id in station_ids:
-            params["station"] = station_id
-            response = requests.get(base_url, params=params, timeout=30)
-            logging.info(f"URL: {response.url}, Status: {response.status_code}")
-            if response.status_code == 200:
-                data = response.json()
-                station_records = [
-                    {
-                        "date": daily_record["date"],
-                        "likelihood": daily_record["likelihood"],
-                        "threshold_type": threshold_type,
-                        "threshold": daily_record["threshold"],
-                        "stationName": data.get("stationName"),
-                        "stationId": data.get("stationId"),
-                        "distanceToThreshold": daily_record["disttothreshold"],
-                        "updated": daily_record["updated"]
-                    }
-                    for threshold_data in data.get("floodLikelihood", [])
-                    for row in threshold_data.values()
-                    for daily_record in row
-                ]           
-                region_data.extend(station_records)
-                model_run = data
+    station_ids = get_region_station_ids(region)
+    station_thresholds = get_region_station_thresholds(station_ids)
+    stations_with_nos_minor = sum(
+        station_info["nos_minor"] for station_info in station_thresholds.values()
+    )
+    stations_with_nws_minor = sum(
+        station_info["nws_minor"] for station_info in station_thresholds.values()
+    )
+    stations_with_both_minor = sum(
+        station_info["nws_minor"] and station_info["nos_minor"]
+        for station_info in station_thresholds.values()
+    )
+    stations_without_nws_with_nos_minor = [
+        f"{station_info['name']}, {station_info['state']} ({station_id})"
+        for station_id, station_info in station_thresholds.items()
+        if not station_info["nws_minor"] and station_info["nos_minor"]
+    ]
+    stations_without_nos_with_nws_minor = [
+        f"{station_info['name']}, {station_info['state']} ({station_id})"
+        for station_id, station_info in station_thresholds.items()
+        if not station_info["nos_minor"] and station_info["nws_minor"]
+    ]
+    stations_without_minor_thresholds = [
+        f"{station_info['name']}, {station_info['state']} ({station_id})"
+        for station_id, station_info in station_thresholds.items()
+        if not station_info["nws_minor"] and not station_info["nos_minor"]
+    ]
+    base_url = "https://api.tidesandcurrents.noaa.gov/dpapi/prod/webapi/htb.json"
+    region_data_combined = []
+    params = {"start_date": start_date.strftime('%Y%m%d'),
+              "end_date": end_date.strftime('%Y%m%d'),
+              "station_flood": "true",
+              "units": "english"}
+    
+    # "any_minor" threshold_type uses nws_minor where present and otherwise nos_minor
+    for station_id in station_ids:
+        station_threshold = station_thresholds[station_id]
+        station_threshold_type = threshold_type
+        if threshold_type == "any_minor":
+            if station_threshold["nws_minor"]:
+                station_threshold_type = "nws_minor"
+            elif station_threshold["nos_minor"]:
+                station_threshold_type = "nos_minor"
             else:
-                logging.error (
-                    f"Please rerun the script. Failed to retrieve data for station {station_id}. Status code: {response.status_code}, Response: {response.text}"
-                )
-        region_data_all.append(region_data)
-    region_data_combined = [item for reg in region_data_all for item in reg]     
-    return region_data_combined
+                continue
+        
+    # Skip stations that don't have the requested threshold type
+        if (
+            threshold_type == "nws_minor"
+            and not station_threshold["nws_minor"]
+        ):
+            continue
+        params["threshold"] = station_threshold_type
+        params["station"] = station_id
+        response = requests.get(base_url, params=params, timeout=30)
+        logging.info(f"URL: {response.url}, Status: {response.status_code}")
+        if response.status_code == 200:
+            data = response.json()
+            station_records = [
+                {
+                    "date": daily_record["date"],
+                    "likelihood": daily_record["likelihood"],
+                    "threshold_type": station_threshold_type,
+                    "threshold": daily_record["threshold"],
+                    "stationName": data.get("stationName"),
+                    "stationId": data.get("stationId"),
+                    "distanceToThreshold": daily_record["disttothreshold"],
+                    "updated": daily_record["updated"]
+                }
+                for threshold_data in data.get("floodLikelihood", [])
+                for row in threshold_data.values()
+                for daily_record in row
+            ]
+            region_data_combined.extend(station_records)
+        else:
+            logging.error(
+                f"Please rerun the script. Failed to retrieve data for station {station_id}. Status code: {response.status_code}, Response: {response.text}"
+            )
 
+    # counts for stations with missing thresholds to inform the user of potential gaps in the calendar data
+    return (
+        region_data_combined,
+        len(station_ids),
+        stations_with_nos_minor,
+        stations_with_nws_minor,
+        stations_with_both_minor,
+        stations_without_nws_with_nos_minor,
+        stations_without_nos_with_nws_minor,
+        stations_without_minor_thresholds,
+    )
+
+def log_station_threshold_counts(
+    region,
+    threshold_type,
+    station_count,
+    stations_with_nos_minor,
+    stations_with_nws_minor,
+    stations_with_both_minor,
+    stations_without_nws_with_nos_minor,
+    stations_without_nos_with_nws_minor,
+    stations_without_minor_thresholds,
+):
+    '''
+    For any named threshold_type, this function returns a logging warning with the count of stations in a region with each threshold type to inform users of potential data gaps. 
+
+    '''
+    if threshold_type not in {"any_minor", "nws_minor", "nos_minor"}:
+        return
+
+    if threshold_type == "nws_minor":
+        missing_threshold_label = "nws_minor"
+        stations_missing_threshold = (
+            stations_without_nws_with_nos_minor
+            + stations_without_minor_thresholds
+        )
+    elif threshold_type == "nos_minor":
+        missing_threshold_label = "nos_minor"
+        stations_missing_threshold = (
+            stations_without_nos_with_nws_minor
+            + stations_without_minor_thresholds
+        )
+    else:
+        missing_threshold_label = "nos_minor or nws_minor"
+        stations_missing_threshold = stations_without_minor_thresholds
+
+    logging.warning(
+        "Available threshold counts for %d total stations in %s region: "
+        "%d with both nws_minor and nos_minor, %d with only nws_minor, %d with only nos_minor, %d with neither. "
+        "The following stations do not have a %s threshold and therefore will not appear in the results even if there is a chance of flooding: %s.",
+        station_count,
+        region,
+        stations_with_both_minor,
+        stations_with_nws_minor - stations_with_both_minor,
+        stations_with_nos_minor - stations_with_both_minor,
+        len(stations_without_minor_thresholds),
+        missing_threshold_label,
+        ", ".join(stations_missing_threshold) or "None",
+    )
 
 def save_region_calendar(save_dir, region, save_name, region_data, threshold_type, minimum_likelihood, cal_language, verbose):
     '''
     This function returns a CSV and ics file formatted for import into your calendar of choice, with the likelihood of high tide flooding for each station on each date, 
-    along with links to NOAA's tide predictions, water levels, and the Coastal Inundation Dashboard for each station
+    along with links to NOAA's tide predictions, water levels, weather, and the Coastal Inundation Dashboard for each station
 
     '''
     if verbose:
@@ -121,7 +264,7 @@ def save_region_calendar(save_dir, region, save_name, region_data, threshold_typ
     ]
     ouptut_language = "_es" if cal_language == "es" else ""
     if save_name is None:
-        save_name = ",".join(region)
+        save_name = "_".join(region)
     output_path_csv = f"{save_dir}/htf_{save_name}_{minimum_likelihood}%min_{threshold_type}_MHHW_calendar{ouptut_language}.csv"
     output_path_ics = f"{save_dir}/htf_{save_name}_{minimum_likelihood}%min_{threshold_type}_MHHW_calendar{ouptut_language}.ics"
 
@@ -133,6 +276,19 @@ def save_region_calendar(save_dir, region, save_name, region_data, threshold_typ
 
     # our dataframe will be created from the region_data list of dictionaries
     final_df = pd.DataFrame(region_data)
+    
+    # Add a monthly reminder on the last day of each returned month to remind users to rerun the script for the latest model results
+    reminder_dates = (
+        pd.to_datetime(final_df["date"])
+        .dt.to_period("M")
+        .drop_duplicates()
+        .sort_values()
+        .map(
+            lambda month: datetime.date(
+                month.year, month.month, month.days_in_month
+            )
+        )
+    )
 
     # round the likelihood values and filter the DataFrame based on the minimum_likelihood
     final_df["likelihood"] = pd.to_numeric(final_df["likelihood"], errors="coerce")
@@ -162,8 +318,8 @@ def save_region_calendar(save_dir, region, save_name, region_data, threshold_typ
         )
         for station_id, date in zip(final_df["stationId"], final_df["Date"])
     ]
-    final_df["highTides"] = final_df["dailyTides"].str["high"]
-    final_df["lowTides"] = final_df["dailyTides"].str["low"]
+    final_df["highTides"] = [tides.get("high", "") for tides in final_df["dailyTides"]]
+    final_df["lowTides"] = [tides.get("low", "") for tides in final_df["dailyTides"]]
     if cal_language == "es":
         subject_label =  "Inundación durante pleamares:  " 
         likelihood_label = "% de probabilidad"
@@ -206,7 +362,7 @@ def save_region_calendar(save_dir, region, save_name, region_data, threshold_typ
             "station": "\nStation: ",
             "threshold_type": "\nThreshold type: ",
             "threshold": f"\nThreshold (ft above MHHW): ",
-            "distance": "\nDistance to Threshold (ft): ",
+            "distance": f"\nDistance to Threshold (ft): ",
             "predicted_tides": "\n\nNOAA CO-OPS Predicted Tides:",
             "high_tides": f"\n - High tides (local, MHHW): ",
             "low_tides": f"\n - Low tides (local, MHHW): ",
@@ -243,8 +399,49 @@ def save_region_calendar(save_dir, region, save_name, region_data, threshold_typ
     description_labels["webcam"] +
     description_labels["weather"] 
     )
-    final_df[calendar_columns].to_csv(output_path_csv, index=False)
-    
+    if cal_language == "es":
+        reminder_title = "Recordatorio: Reejecuta el script noaa_htf_calendar y actualiza calendario"
+        reminder_description = (
+            "Favor de reejecutar el script noaa_htf_calendar para obtener"
+            "los resultados más recientes del modelo, los cuales podrían"
+            "cambiar la probabilidad de los eventos. Al ejecutar el script"
+            "desde el mismo directorio local, se sobrescribirá el archivo"
+            "'.ics' existente. El archivo '.ics' actualizado debe volver "
+            "a cargarse en este mismo calendario; esto actualizará"
+            "automáticamente los eventos existentes y añadirá cualquier evento nuevo."
+            "Para obtener más información, consulte el README en"
+            "https://github.com/NOAA-CO-OPS/hightideflooding_calendar."
+        )
+    else:
+        reminder_title = "Reminder: Rerun noaa_htf_calendar script and refresh calendar" 
+        reminder_description = (
+            "Please rerun the noaa_htf_calendar script for the latest model results "
+            "which could change the likelihood of events. Rerunning the script from "
+            "the same local directory will overwrite the existing ics file. The updated"
+            "ics file should be reuploaded to this existing calendar and will update "
+            "existing events automatically and add any new events. For more "
+            "information, see the README at "
+            "https://github.com/NOAA-CO-OPS/hightideflooding_calendar."
+        )
+    reminder_rows = [
+        {
+            "Subject": reminder_title,
+            "Start Date": reminder_date.strftime("%m/%d/%Y"),
+            "Start Time": "12:01 AM",
+            "End Date": reminder_date.strftime("%m/%d/%Y"),
+            "End Time": "11:59 PM",
+            "All day event": "TRUE",
+            "Description": reminder_description,
+        }
+        for reminder_date in reminder_dates
+    ]
+    calendar_output_df = pd.concat(
+        [final_df[calendar_columns], pd.DataFrame(reminder_rows, columns=calendar_columns)],
+        ignore_index=True,
+    )
+    calendar_output_df.to_csv(output_path_csv, index=False)
+
+    # ensure all-day event for calendar import and create an ics file for import into Google Calendar, Outlook, and Apple Calendar
     ics_calendar = IcsCalendar()
     for _, calendar_row in final_df.iterrows():
         event_date = calendar_row["Date"].date()
@@ -258,10 +455,24 @@ def save_region_calendar(save_dir, region, save_name, region_data, threshold_typ
         event.make_all_day()
         ics_calendar.events.add(event)
 
+    for reminder_date in reminder_dates:
+        event = IcsEvent(
+            name=reminder_title,
+            begin=datetime.datetime.combine(reminder_date, datetime.time.min),
+            end=datetime.datetime.combine(reminder_date, datetime.time.min),
+            description=reminder_description,
+            uid=(
+                f"{save_name}-{threshold_type}-rerun-"
+                f"{reminder_date:%Y%m}@noaa-htf-calendar"
+            ),
+        )
+        event.make_all_day()
+        ics_calendar.events.add(event)
+
     with open(output_path_ics, "w", encoding="utf-8") as ics_file:
         ics_file.write(ics_calendar.serialize())
-    logging.warning(f"Saved {len(final_df)} rows to {output_path_csv}")
-    logging.warning(f"Saved {len(final_df)} events to {output_path_ics}")
+    logging.warning(f"Saved {len(calendar_output_df)} rows to {output_path_csv}")
+    logging.warning(f"Saved {len(ics_calendar.events)} events to {output_path_ics}")
 
 
 def get_daily_tides(station_id, start_date, end_date):
@@ -269,14 +480,33 @@ def get_daily_tides(station_id, start_date, end_date):
     This function uses the NOAA Tides and Currents API to get the predictions by date and station, both of which are defined by the 
     save_region_calendar function  
     '''
-    station = Station(station_id)
-    df = station.get_data(begin_date=start_date,
-                          end_date=end_date,
-                          product='predictions',
-                          datum='MHHW',
-                          units='english',
-                          time_zone='lst_ldt',
-                          interval='hilo').reset_index()
+    try:
+        station = Station(station_id)
+        df = station.get_data(begin_date=start_date,
+                              end_date=end_date,
+                              product='predictions',
+                              datum='MHHW',
+                              units='english',
+                              time_zone='lst_ldt',
+                              interval='hilo').reset_index()
+    except COOPSAPIError as error:
+        if "No Predictions data was found" not in str(error):
+            raise
+        logging.warning(
+            "No MHHW tide predictions available for station %s; leaving tide details blank. %s",
+            station_id,
+            error,
+        )
+        return {}
+    except requests.exceptions.JSONDecodeError as error:
+        logging.warning(
+            "Could not retrieve tide predictions for station %s because NOAA "
+            "returned a non-JSON response: %s. Calendar events will omit tide "
+            "details for this station.",
+            station_id,
+            error,
+        )
+        return {}
     df.loc[df['type']=='H','type'] = 'High'
     df.loc[df['type']=='L','type'] = 'Low'
     t_col = pd.to_datetime(df['t'])
@@ -289,7 +519,7 @@ def get_daily_tides(station_id, start_date, end_date):
         .to_dict(orient='index'))
     return final_dict
 
-
+# Flood likelihood percentages are rounded based on the precision of the model: 0 to <5% rounds to 0%, 5 to 100% rounds to the nearest 5%.
 def round_likelihood(value):
     '''
     Round likelihoods.
@@ -309,7 +539,7 @@ def state_by_region(region_name):
                    'WesternPacificIslands','Caribbean']:
         if region_name == 'Northeast':
             states = ['ME','NH','MA','RI','CT']
-        elif region_name == 'MidAtlantic':
+        elif region_name == 'Mid-Atlantic':
             states = ['NY','NJ','PA','DE','MD','DC','VA']
         elif region_name == 'Southeast':
             states = ['NC','SC','GA','FL']
@@ -385,8 +615,8 @@ def parse_region_arg(region_args):
 
 
 def check_threshold_type_arg(threshold_type):
-    if threshold_type not in ['nos_minor','nws_minor','0.5','1.0','1.5','2.0','2.5']:
-        raise ValueError('threshold_type must be one of the following: nos_minor, nws_minor, 0.5, 1.0, 1.5, 2.0, 2.5')
+    if threshold_type not in ['any_minor','nos_minor','nws_minor','0.5','1.0','1.5','2.0','2.5']:
+        raise ValueError('threshold_type must be one of the following: any_minor, nos_minor, nws_minor, 0.5, 1.0, 1.5, 2.0, 2.5')
 
 
 if __name__ == '__main__':
@@ -394,15 +624,15 @@ if __name__ == '__main__':
     parser.add_argument('--region',
                         nargs='+',
                         default='WestCoast',
-                        help="The region to query. Can be a single region, a n-element list of regions, or a four-element bounding box of floats in the following format: lat_min, lat_max, lon_min, lon_max. For example: --region WestCoast GulfCoast EasternPacificIslands; --region CA OR ; --region 20 40 -80 -60. Default value is WestCoast.")
+                        help="The region to query. Can be a single region, a n-element list of regions, or a four-element bounding box of floats in the following format: lat_min, lat_max, lon_min, lon_max. For example: --region WestCoast Gulfcoast ; --region CA OR ; --region Southeast MD ; --region 20 40 -80 -60. Default value is WestCoast.")
     parser.add_argument('--threshold_type',
                         type=str,
-                        default='nos_minor',
-                        help='The flood elevation threshold to use. Available options are: "nos_minor", "nws_minor", "0.5", "1.0", "1.5", "2.0", "2.5". The numeric values represent feet above mean higher high water datum. Default value is nos_minor.')
+                        default='nws_minor',
+                        help='The flood elevation threshold to use. "any_minor" uses nws_minor where present and otherwise nos_minor. Other options are "nos_minor", "nws_minor", "0.5", "1.0", "1.5", "2.0", and "2.5". Numeric values represent feet above mean higher high water datum. Default value is nws_minor.')
     parser.add_argument('--min_likelihood',
                         type=float,
                         default=10,
-                        help='The minimum likelihood percentage for inclusion in the calendar. Events below this threshold will be excluded from the output csv and ics files. Default value is 10.')
+                        help='The minimum likelihood percentage for inclusion in the calendar. Events below this threshold will be excluded from the output CSV. Default value is 10.')
     parser.add_argument('--save_name',
                         type=str,
                         default=None,
@@ -423,5 +653,24 @@ if __name__ == '__main__':
     args = parser.parse_args()
     check_threshold_type_arg(args.threshold_type)
     region = parse_region_arg(args.region)
-    region_data = get_region_htf_preds(region, args.threshold_type, args.verbose)
+    (
+        region_data,
+        station_count,
+        stations_with_nos_minor,
+        stations_with_nws_minor,
+        stations_with_both_minor,
+        stations_without_nws_with_nos_minor,
+        stations_without_nos_with_nws_minor,
+        stations_without_minor_thresholds,
+    ) = get_region_htf_preds(region, args.threshold_type, args.verbose)
+    log_station_threshold_counts(region, args.threshold_type,
+        station_count,
+        stations_with_nos_minor,
+        stations_with_nws_minor,
+        stations_with_both_minor,
+        stations_without_nws_with_nos_minor,
+        stations_without_nos_with_nws_minor,
+        stations_without_minor_thresholds,
+    )
     save_region_calendar(args.save_dir, args.region, args.save_name, region_data, args.threshold_type, args.min_likelihood, args.cal_language, args.verbose)
+    
