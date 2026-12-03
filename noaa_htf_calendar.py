@@ -417,7 +417,7 @@ def save_region_calendar(save_dir, region, save_name, region_data, threshold_typ
         reminder_description = (
             "Please rerun the noaa_htf_calendar script for the latest model results "
             "which could change the likelihood of events. Rerunning the script from "
-            "the same local directory will overwrite the existing ics file. The updated"
+            "the same local directory will overwrite the existing ics file. The updated "
             "ics file should be reuploaded to this existing calendar and will update "
             "existing events automatically and add any new events. For more "
             "information, see the README at "
