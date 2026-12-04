@@ -13,7 +13,7 @@
 ## Users will need to manually import the resulting ics file into Google Calendar, Outlook, or Apple Calendar as a new calendar (recommended separate from your personal calendar) to view the 
 ## HTF likelihood events for each station.     
 ##           
-## Authors: Liana Heberer, Matthew Conlin, Karen Kavanaugh, Bret Folger, William Brooks, Doug Marcy
+## Authors: Liana Heberer, Matthew Conlin, Karen Kavanaugh, Bret Folger, William Brooks, Doug Marcy, Aranzazu Lascurain
 
 
 import argparse
@@ -22,6 +22,7 @@ import logging
 from ics import Calendar as IcsCalendar, Event as IcsEvent
 from noaa_coops import Station, get_stations_from_bbox
 from noaa_coops.station import COOPSAPIError
+import numpy as np
 import pandas as pd
 from pprint import pformat
 import requests
@@ -264,7 +265,10 @@ def save_region_calendar(save_dir, region, save_name, region_data, threshold_typ
     ]
     ouptut_language = "_es" if cal_language == "es" else ""
     if save_name is None:
-        save_name = "_".join(region)
+        if isinstance(region, list):
+            save_name = "_".join(region)
+        else:
+            save_name = region
     output_path_csv = f"{save_dir}/htf_{save_name}_{minimum_likelihood}%min_{threshold_type}_MHHW_calendar{ouptut_language}.csv"
     output_path_ics = f"{save_dir}/htf_{save_name}_{minimum_likelihood}%min_{threshold_type}_MHHW_calendar{ouptut_language}.ics"
 
@@ -301,7 +305,8 @@ def save_region_calendar(save_dir, region, save_name, region_data, threshold_typ
     for station_id, station_rows in final_df.groupby("stationId"):
         requested_dates = station_rows["Date"].dt.strftime("%Y%m%d")
         if len(requested_dates)==1:
-            requested_dates = requested_dates._append(pd.Series((pd.to_datetime(requested_dates.iloc[0])+pd.DateOffset(days=1)).strftime('%Y%m%d'))).reset_index(drop=True)
+            new_date = pd.Series([(pd.to_datetime(requested_dates.iloc[0]) + pd.DateOffset(days=1)).strftime('%Y%m%d')])
+            requested_dates = pd.concat([requested_dates, new_date], ignore_index=True)
         daily_tides = get_daily_tides(
             station_id,
             start_date=requested_dates.min(),
@@ -319,9 +324,11 @@ def save_region_calendar(save_dir, region, save_name, region_data, threshold_typ
         for station_id, date in zip(final_df["stationId"], final_df["Date"])
     ]
     final_df["highTides"] = [tides.get("high", "") for tides in final_df["dailyTides"]]
+    final_df["highTides"] = final_df["highTides"].replace('','Not found').replace(np.nan,'Not found')
     final_df["lowTides"] = [tides.get("low", "") for tides in final_df["dailyTides"]]
+    final_df["lowTides"] = final_df["lowTides"].replace('','Not found').replace(np.nan,'Not found')
     if cal_language == "es":
-        subject_label =  "Inundación durante pleamares:  " 
+        subject_label =  "Inundación durante mareas altas:  " 
         likelihood_label = "% de probabilidad"
     else:
         subject_label = "HTF: "
@@ -347,8 +354,8 @@ def save_region_calendar(save_dir, region, save_name, region_data, threshold_typ
             "threshold": f"\nUmbral (pies sobre MHHW): ",
             "distance": "\nDistancia al umbral (pies): ",
             "predicted_tides": "\n\nPredicciones de mareas de NOAA CO-OPS: ",
-            "high_tides": f"\n - Pleamares (hora local, MHHW): ",
-            "low_tides": f"\n - Bajamares (hora local, MHHW): ",
+            "high_tides": f"\n - Mareas Altas (hora local, MHHW): ",
+            "low_tides": f"\n - Mareas Bajas (hora local, MHHW): ",
             "chart": "\nTabla de mareas: ",
             "flood_warnings": "\n\nConsulte las alertas de inundaciones en tiempo real en el sitio de NOAA CO-OPS: ",
             "water_levels": "\n\nObserve los niveles de agua tanto en tiempo real como históricos en NOAA CO-OPS: ",
@@ -400,11 +407,11 @@ def save_region_calendar(save_dir, region, save_name, region_data, threshold_typ
     description_labels["weather"] 
     )
     if cal_language == "es":
-        reminder_title = "Recordatorio: Reejecuta el script noaa_htf_calendar y actualiza calendario"
+        reminder_title = "Recordatorio: Vuelva a ejecutar el script noaa_htf_calendar y actualize el calendario"
         reminder_description = (
             "Favor de reejecutar el script noaa_htf_calendar para obtener"
             "los resultados más recientes del modelo, los cuales podrían"
-            "cambiar la probabilidad de los eventos. Al ejecutar el script"
+            "cambiar la probabilidad de los eventos. Si vuelves a ejecutar el script"
             "desde el mismo directorio local, se sobrescribirá el archivo"
             "'.ics' existente. El archivo '.ics' actualizado debe volver "
             "a cargarse en este mismo calendario; esto actualizará"
@@ -441,6 +448,9 @@ def save_region_calendar(save_dir, region, save_name, region_data, threshold_typ
     )
     calendar_output_df.to_csv(output_path_csv, index=False)
 
+    # convert any NaN or float values to empty strings for pd  
+    final_df["Description"] = final_df["Description"].fillna("").astype(str)
+    
     # ensure all-day event for calendar import and create an ics file for import into Google Calendar, Outlook, and Apple Calendar
     ics_calendar = IcsCalendar()
     for _, calendar_row in final_df.iterrows():
